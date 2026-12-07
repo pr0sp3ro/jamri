@@ -1,10 +1,13 @@
 package cli
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sort"
+	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -84,9 +87,14 @@ func historyArguments(args []string) ([]string, bool, error) {
 }
 
 type historyDay struct {
-	lines  []string
+	rows   []historyRow
 	work   int64
 	pauses int64
+}
+
+type historyRow struct {
+	line    string
+	details []string
 }
 
 func printHistory(db *store.Store, from, until time.Time, details bool) error {
@@ -178,21 +186,23 @@ func printHistory(db *store.Store, from, until time.Time, details bool) error {
 				}
 			}
 
-			line := fmt.Sprintf("%d\t%s\t%s\t%s\t%s\t%s\t%s\n", task.ID, localStart.Format("15:04:05"), label,
-				formatDuration(work), formatDuration(pauseSeconds), task.Category, task.Name)
-			day.lines = append(day.lines, line)
+			row := historyRow{
+				line: fmt.Sprintf("%d\t%s\t%s\t%s\t%s\t%s\t%s\n", task.ID, localStart.Format("15:04:05"), label,
+					formatDuration(work), formatDuration(pauseSeconds), task.Category, task.Name),
+			}
 
 			if details {
 				if task.Quality.Valid {
-					day.lines = append(day.lines, fmt.Sprintf("  Quality: %s\n", task.Quality.String))
+					row.details = append(row.details, fmt.Sprintf("  Quality: %s\n", task.Quality.String))
 				}
 
 				if task.Focus.Valid {
-					day.lines = append(day.lines, fmt.Sprintf("  Focus: %s\n", task.Focus.String))
+					row.details = append(row.details, fmt.Sprintf("  Focus: %s\n", task.Focus.String))
 				}
 			}
 
-			day.lines = append(day.lines, pauseLines...)
+			row.details = append(row.details, pauseLines...)
+			day.rows = append(day.rows, row)
 			day.work += work
 			day.pauses += pauseSeconds
 
@@ -231,23 +241,45 @@ func printHistory(db *store.Store, from, until time.Time, details bool) error {
 			return err
 		}
 
-		writer := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-
-		if _, err := fmt.Fprintln(writer, "ID\tSTART\tEND\tWORK\tPAUSES\tCATEGORY\tTASK"); err != nil {
-			return err
-		}
-
-		for _, line := range day.lines {
-			if _, err := fmt.Fprint(writer, line); err != nil {
-				return err
-			}
-		}
-
-		if err := writer.Flush(); err != nil {
+		if err := writeHistoryTable(os.Stdout, day.rows); err != nil {
 			return err
 		}
 
 		if _, err := fmt.Printf("\nTotal work:   %s\nTotal pauses: %s\n\n", formatDuration(day.work), formatDuration(day.pauses)); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func writeHistoryTable(out io.Writer, rows []historyRow) error {
+	var table bytes.Buffer
+	writer := tabwriter.NewWriter(&table, 0, 0, 2, ' ', 0)
+
+	if _, err := fmt.Fprintln(writer, "ID\tSTART\tEND\tWORK\tPAUSES\tCATEGORY\tTASK"); err != nil {
+		return err
+	}
+
+	for _, row := range rows {
+		if _, err := fmt.Fprint(writer, row.line); err != nil {
+			return err
+		}
+	}
+
+	if err := writer.Flush(); err != nil {
+		return err
+	}
+
+	// Detail lines contain no tabs and would split tabwriter columns, so they are inserted after alignment.
+	lines := strings.SplitAfter(table.String(), "\n")
+
+	if _, err := io.WriteString(out, lines[0]); err != nil {
+		return err
+	}
+
+	for i, row := range rows {
+		if _, err := io.WriteString(out, lines[i+1]+strings.Join(row.details, "")); err != nil {
 			return err
 		}
 	}
